@@ -331,8 +331,8 @@ test("spawnInTerminal: title alone prepends just the title line", () => {
   assert.equal(scripted, `printf '\\033]0;%s\\007' 'dex abc123'\nexec claude`);
 });
 
-test("FOCUS_OR_SPAWN_TEMPLATES: only Terminal + iTerm2; each carries {cmd} and {title}", () => {
-  assert.deepEqual(Object.keys(FOCUS_OR_SPAWN_TEMPLATES).sort(), ["Terminal", "iTerm2"]);
+test("FOCUS_OR_SPAWN_TEMPLATES: Terminal, iTerm2 + Rex; each carries {cmd} and {title}", () => {
+  assert.deepEqual(Object.keys(FOCUS_OR_SPAWN_TEMPLATES).sort(), ["Rex", "Terminal", "iTerm2"]);
   for (const template of Object.values(FOCUS_OR_SPAWN_TEMPLATES)) {
     assert.match(template!, /\{cmd\}/);
     assert.match(template!, /\{title\}/);
@@ -423,6 +423,45 @@ test("spawnInTerminal: a focusMarker on a terminal without a focus hook spawns p
   assert.match(launch, /kitty/);
   assert.ok(!launch.includes("custom title"), "kitty must not get the raise-or-spawn template");
   assert.ok(!launch.includes("{title}"), "no title placeholder to leak");
+});
+
+test("focusTitleLiteral: Rex gets only the shell single-quote layer", () => {
+  assert.equal(focusTitleLiteral('/a"b\\c', "Rex"), '/a"b\\c');
+  assert.equal(focusTitleLiteral("/it's", "Rex"), "/it'\\''s");
+});
+
+/** Run `spawnInTerminal` with stubs and return the `sh -c` launcher it built. */
+function launchFor(opts: { terminalApp: string; focusMarker?: string }): string {
+  let launch = "";
+  spawnInTerminal({
+    command: "exec claude",
+    terminal: { terminalApp: opts.terminalApp },
+    label: "dex-abc",
+    focusMarker: opts.focusMarker,
+    spawn: ((_cmd: string, args: string[]) => {
+      launch = args[1]!;
+      return { on() {}, unref() {} } as never;
+    }) as never,
+    writeScript: () => "/tmp/perch-terminal/dex-abc.sh",
+  });
+  return launch;
+}
+
+test("spawnInTerminal: Rex opens a tab in the Perch session, creating it if missing", () => {
+  const launch = launchFor({ terminalApp: "Rex" });
+  assert.match(launch, /rex run -s Perch -- sh \/tmp\/perch-terminal\/dex-abc\.sh;/);
+  assert.match(launch, /else rex new Perch -- sh \/tmp\/perch-terminal\/dex-abc\.sh;/);
+  assert.match(launch, /Rex Server\.app\/Contents\/MacOS/, "rex is findable off the daemon PATH");
+  assert.match(launch, /open -a Rex$/);
+});
+
+test("spawnInTerminal: Rex raise-or-spawn focuses the labelled block, else labels a new one", () => {
+  const launch = launchFor({ terminalApp: "Rex", focusMarker: "/wt/it's" });
+  const marker = `'/wt/it'\\''s'`;
+  assert.ok(launch.includes(`rex focus -s Perch ${marker} >/dev/null 2>&1 || `), launch);
+  assert.ok(launch.includes(`rex run -s Perch --label ${marker} -- sh `), launch);
+  assert.ok(launch.includes(`rex block rename -s Perch ${marker};`), launch);
+  assert.ok(!launch.includes("{title}"), "expected {title} fully substituted");
 });
 
 test("spawnInTerminal: a spawn throw is caught and reported ok:false", () => {

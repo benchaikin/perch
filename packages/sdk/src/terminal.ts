@@ -31,6 +31,53 @@ export const DEFAULT_TERMINAL =
   `-e 'tell application "Terminal" to activate'`;
 
 /**
+ * The Rex session every Perch spawn lands in. Run outside a Rex pane (as the
+ * daemon is), `rex` refuses to guess between several sessions, so Perch owns
+ * one, creating it on first use.
+ */
+export const REX_SESSION = "Perch";
+
+/**
+ * Rex's installer puts `rex` on the PATH of interactive shells only, so the
+ * daemon's environment may lack it; append the two places Rex ships the binary.
+ * (PATH splits on `:` alone, so the spaces in these dirs are fine.)
+ */
+const REX_PATH =
+  `PATH="$PATH:$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS` +
+  `:/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS"`;
+
+const REX_HAS_SESSION = `rex session inspect ${REX_SESSION} >/dev/null 2>&1`;
+
+/**
+ * Bring the Perch session to the front. `session.select` only works when Rex.app
+ * has Remote Control on (off by default); otherwise it fails silently and
+ * `open -a Rex` at least raises the app.
+ */
+const REX_SHOW =
+  `rex do session.select session_id="$(rex session inspect ${REX_SESSION} --json | ` +
+  `sed -n 's/.*"session_id": *"\\([^"]*\\)".*/\\1/p' | head -n 1)" >/dev/null 2>&1; ` +
+  `open -a Rex`;
+
+const REX_SPAWN =
+  `${REX_PATH}; ` +
+  `if ${REX_HAS_SESSION}; then rex run -s ${REX_SESSION} -- {cmd}; ` +
+  `else rex new ${REX_SESSION} -- {cmd}; fi; ` +
+  REX_SHOW;
+
+/**
+ * Rex's raise-or-spawn keys on the block label, which (unlike a title) the
+ * running program can't overwrite. A fresh session's only block is the focused
+ * one, so `block rename` with no target labels it.
+ */
+const REX_FOCUS_OR_SPAWN =
+  `${REX_PATH}; ` +
+  `if ${REX_HAS_SESSION}; then ` +
+  `rex focus -s ${REX_SESSION} '{title}' >/dev/null 2>&1 || ` +
+  `rex run -s ${REX_SESSION} --label '{title}' -- {cmd}; ` +
+  `else rex new ${REX_SESSION} -- {cmd} && rex block rename -s ${REX_SESSION} '{title}'; fi; ` +
+  REX_SHOW;
+
+/**
  * Built-in launcher presets keyed by terminal app, so the user just picks their
  * terminal in Settings. Each carries the same `{cmd}` placeholder. `Custom` is
  * not here — it's the free-text {@link GlobalTerminalConfig.logTerminal} escape hatch.
@@ -46,6 +93,7 @@ export const TERMINAL_APP_TEMPLATES = {
   WezTerm: `open -na WezTerm --args start -- sh -c "{cmd}"`,
   Ghostty: `open -na Ghostty --args -e sh -c "{cmd}"`,
   tmux: `tmux new-window "{cmd}"`,
+  Rex: REX_SPAWN,
 } as const;
 
 /** A known terminal app name (a key of {@link TERMINAL_APP_TEMPLATES}). */
@@ -62,9 +110,9 @@ export type TerminalApp = keyof typeof TERMINAL_APP_TEMPLATES;
  * sticky `custom title` / session `name`, which terminal output can't clobber) so
  * the next jump finds it. Each carries both `{cmd}` and `{title}` placeholders.
  *
- * Limited to Terminal.app + iTerm2 (the AppleScript-scriptable apps Perch already
- * tints); kitty/WezTerm/Ghostty/tmux and custom templates have no entry here and
- * fall back to the plain (always-new-window) launcher.
+ * Limited to Terminal.app + iTerm2 (via AppleScript) and Rex (via its CLI, see
+ * {@link REX_FOCUS_OR_SPAWN}); kitty/WezTerm/Ghostty/tmux and custom templates
+ * have no entry here and fall back to the plain (always-new-window) launcher.
  */
 export const FOCUS_OR_SPAWN_TEMPLATES: Partial<Record<TerminalApp, string>> = {
   Terminal:
@@ -106,6 +154,7 @@ export const FOCUS_OR_SPAWN_TEMPLATES: Partial<Record<TerminalApp, string>> = {
     `-e 'set name to "{title}"' ` +
     `-e 'end tell' ` +
     `-e 'end tell'`,
+  Rex: REX_FOCUS_OR_SPAWN,
 };
 
 /**
@@ -153,6 +202,7 @@ export const TERMINAL_SETTINGS_FIELDS: SettingsField[] = [
       { value: "WezTerm", label: "WezTerm" },
       { value: "Ghostty", label: "Ghostty" },
       { value: "tmux", label: "tmux" },
+      { value: "Rex", label: "Rex" },
       { value: "Custom", label: "Custom (use the command below)" },
     ],
   },
@@ -254,7 +304,7 @@ export function resolveTerminalTemplate(cfg: GlobalTerminalConfig): string {
  * chosen terminal can't be driven that way (so the caller spawns plainly).
  * Mirrors {@link resolveTerminalTemplate}'s precedence: a custom `logTerminal`
  * template is opaque to us → none; a terminal with a {@link FOCUS_OR_SPAWN_TEMPLATES}
- * entry (iTerm2) → itself; an unknown/unset/Custom app resolves to the Terminal.app
+ * entry (iTerm2, Rex) → itself; an unknown/unset/Custom app resolves to the Terminal.app
  * default (which is focusable); any other listed-but-unsupported app (kitty, …) → none.
  */
 export function focusableApp(cfg: GlobalTerminalConfig): TerminalApp | undefined {
@@ -285,15 +335,17 @@ export function resolveSpawnTemplate(
 }
 
 /**
- * Escape a focus marker so it can be dropped into a `{title}` placeholder, which
- * sits inside an AppleScript `"…"` string nested inside a single-quoted `osascript
- * -e '…'` shell argument. Two layers: AppleScript (escape `\` then `"`), then the
- * shell single-quote (a literal `'` becomes the POSIX `'\''` dance) so a marker
- * with a quote can't break out of either. Pure + unit-testable.
+ * Escape a focus marker so it can be dropped into a `{title}` placeholder. For the
+ * AppleScript terminals that placeholder sits inside an AppleScript `"…"` string
+ * nested inside a single-quoted `osascript -e '…'` shell argument, so it gets two
+ * layers: AppleScript (escape `\` then `"`), then the shell single-quote (a
+ * literal `'` becomes the POSIX `'\''` dance) so a marker with a quote can't break
+ * out of either. Rex's `{title}` is a bare shell single-quoted word, so it gets
+ * only the shell layer. Pure + unit-testable.
  */
-export function focusTitleLiteral(marker: string): string {
-  const apple = marker.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-  return apple.replaceAll("'", `'\\''`);
+export function focusTitleLiteral(marker: string, app?: TerminalApp): string {
+  const inner = app === "Rex" ? marker : marker.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return inner.replaceAll("'", `'\\''`);
 }
 
 /** Clamp a 0–255 RGB channel to an integer in range (iTerm2's OSC 6 uses 0–255). */
@@ -545,7 +597,8 @@ export function spawnInTerminal(opts: SpawnInTerminalOptions): { ok: boolean; me
     let launch = applyTemplate(template, `sh ${scriptPath}`);
     // Substitute the (escaped) marker into the raise-or-spawn template's `{title}`.
     if (focusable && opts.focusMarker !== undefined) {
-      launch = launch.split("{title}").join(focusTitleLiteral(opts.focusMarker));
+      const literal = focusTitleLiteral(opts.focusMarker, focusableApp(opts.terminal));
+      launch = launch.split("{title}").join(literal);
     }
     const child = spawnFn("sh", ["-c", launch], { detached: true, stdio: "ignore" });
     child.on("error", (err: Error) => opts.log?.(`terminal launch failed: ${err.message}`));
